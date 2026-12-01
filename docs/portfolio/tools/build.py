@@ -116,7 +116,7 @@ def make_card(run, number, output=ROOT):
     checks = ''.join(f'<li>{esc(key.replace("_", " "))}</li>' for key in run['checks'])
     workflow = f'https://github.com/newdarwindev/runspindle-demo-{case}/tree/{run["childCommits"]["workflows/"+case]}'
     return f'''<article class="case" id="{case}" data-case="{case}">
-  <header class="case-header"><div><p class="eyebrow">{number:02} / {esc(label)}</p><h2>{esc(title)}</h2><p>{esc(description)}</p></div><span class="badge">Verified fixture</span></header>
+  <header class="case-header"><div><p class="eyebrow">{number:02} / {esc(label)}</p><h2>{esc(title)}</h2><p>{esc(description)}</p></div><span class="badge">Fixture replay verified</span></header>
   <p class="outcome">{esc(outcome)}</p>
   <div class="case-grid">
     <section class="media-panel" aria-label="{esc(label)} recordings">
