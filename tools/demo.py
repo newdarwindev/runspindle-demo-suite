@@ -42,14 +42,48 @@ def record_attempt_start(checkpoint,current,started):
  checkpoint.setdefault('attemptHistory',[]).append({'number':checkpoint['attempts'],'startedAt':started,'parentCommit':current['parentCommit'],'childCommits':current['childCommits']})
  return checkpoint
 
-def run(case,fault='normal',resume=None):
+class DepositTimer:
+ def __init__(self):
+  self.start = None
+  self.correlation = uuid.uuid4().hex
+  self.status = "not_started"
+  self.duration = None
+
+ def accept(self, state):
+  expected = {"id":"deposit-107", "reference":"invoice-107", "amount":540,
+              "account":fixture("bookkeeper-deposit")["accounts"]["mock-bank"]}
+  if (self.start is None and state["runId"] == self.correlation and
+      state["rows"].count(expected) == 1 and sum(row["id"] == expected["id"] for row in state["rows"]) == 1):
+   self.start = time.monotonic_ns()
+   self.status = "oracle_failure"
+
+ def remaining(self):
+  return max(0, 120 - (time.monotonic_ns() - self.start) / 1e9) if self.start is not None else 120
+
+ def finish(self, state, verified):
+  if self.start is None:
+   return
+  kinds = [e["kind"] for e in state["events"] if e.get("app") == "mock-bank" and
+           e.get("runId") == self.correlation and e.get("account") == fixture("bookkeeper-deposit")["accounts"]["mock-bank"]]
+  elapsed = time.monotonic_ns() - self.start
+  if elapsed > 120_000_000_000:
+   self.status = "timeout"
+  elif (verified and state.get("runId") == self.correlation and "handoff-required" in kinds and
+        "operator-handback" in kinds[kinds.index("handoff-required")+1:]):
+   self.status = "verified"
+   self.duration = elapsed
+
+
+def run(case,fault='normal',resume=None,timer=None):
  if resume:
   if Path(resume).name!=resume:raise ValueError('Invalid run ID')
   runid=resume;out=ROOT/'artifacts'/runid;checkpoint=json.loads((out/'checkpoint.json').read_text())
   validate_resume_ownership(checkpoint,load(case),case,runid)
   fault=checkpoint['fault'];checkpoint['attempts']+=1
  else:
-  runid=f'{case}-{uuid.uuid4().hex[:12]}';out=ROOT/'artifacts'/runid;out.mkdir(parents=True);reset(case,fault);state=load(case);state['runId']=runid;save(case,state)
+  runid=timer.correlation if timer else f'{case}-{uuid.uuid4().hex[:12]}';out=ROOT/'artifacts'/runid;out.mkdir(parents=True);reset(case,fault);state=load(case);state['runId']=runid;save(case,state)
+  if timer:
+   timer.accept(load(case))
   checkpoint={'runId':runid,'case':case,'fault':fault,'attempts':1,'app':fixture(case)['source'],'account':fixture(case)['accounts'][fixture(case)['source']],'record':None,'lastIndependentResult':None,'status':'started'}
  start=time.time();current={'parentCommit':sha(ROOT),'childCommits':{str(p.relative_to(ROOT)):sha(p) for top in ['apps','workflows'] for p in (ROOT/top).iterdir() if p.is_dir()}}
  if resume and 'provenance' not in checkpoint and (out/'manifest.json').exists():
@@ -69,15 +103,17 @@ def run(case,fault='normal',resume=None):
     if time.time()>deadline:raise RuntimeError('Selected target remains offline: '+target)
     time.sleep(.25)
   (out/'worker.json').unlink(missing_ok=True)
-  p=subprocess.run(['node',str(ROOT/'tools/worker.cjs'),case,str(out),fault],cwd=ROOT,capture_output=True,text=True,env={k:v for k,v in os.environ.items() if k!='DEMO_HARNESS_KEY'})
+  p=subprocess.run(['node',str(ROOT/'tools/worker.cjs'),case,str(out),fault],cwd=ROOT,capture_output=True,text=True,timeout=timer.remaining() if timer else None,env={k:v for k,v in os.environ.items() if k!='DEMO_HARNESS_KEY'})
   if not (out/'worker.json').exists():(out/'worker.json').write_text(json.dumps({'status':'blocked','reason':p.stderr[-2500:]}))
  worker=json.loads((out/'worker.json').read_text());verdict=verify(case)
  if verdict['passed']:
-  observed=subprocess.run(['node',str(ROOT/'tools/observer.cjs'),case,str(out)],cwd=ROOT,capture_output=True,text=True,env={k:v for k,v in os.environ.items() if k!='DEMO_HARNESS_KEY'})
+  observed=subprocess.run(['node',str(ROOT/'tools/observer.cjs'),case,str(out),runid],cwd=ROOT,capture_output=True,text=True,timeout=timer.remaining() if timer else None,env={k:v for k,v in os.environ.items() if k!='DEMO_HARNESS_KEY'})
   observer_path=out/'browser-verification.json';observer=json.loads(observer_path.read_text()) if observer_path.exists() else {'verified':False,'reason':observed.stderr[-2000:]}
   verdict['checks']['independent_browser_readback']=observer['verified'];verdict['passed']=verdict['passed'] and observer['verified']
   if not observer['verified']:worker={'status':'blocked','reason':'Independent browser readback failed: '+observer.get('reason','unknown')}
 
+ if timer:
+  timer.finish(load(case), verdict["passed"] and observed.returncode == 0)
  progress_path=out/'worker-checkpoint.json'
  if progress_path.exists():
   progress=json.loads(progress_path.read_text());source=load(case);observations=progress.get('completedScopes',{});valid=all(rows==scoped_rows(case,scope,source['rows']) for scope,rows in observations.items());progress['sourceIndependentVerified']=valid;progress_path.write_text(json.dumps(progress,indent=2));verdict['checks']['checkpoint_source_readback']=valid;verdict['passed']=verdict['passed'] and valid;checkpoint['record']=progress.get('recordIds');checkpoint['lastIndependentSourceResult']={'verified':valid,'scopes':list(observations)}
@@ -89,7 +125,9 @@ def run(case,fault='normal',resume=None):
  checkpoint['attemptHistory'][-1].update(finishedAt=time.time(),outcome='verified' if verdict['passed'] else worker['status'],clips=[p.name for p in out.glob('*.webm') if p.name not in media_before])
  (out/'checkpoint.json').write_text(json.dumps(checkpoint,indent=2));(out/'verification.json').write_text(json.dumps(verdict,indent=2));(out/'worker.json').write_text(json.dumps(worker,indent=2))
  manifest={'runId':runid,'case':case,'fault':fault,'seed':107,'parentCommit':checkpoint['provenance']['parentCommit'],'childCommits':checkpoint['provenance']['childCommits'],'attempts':checkpoint['attemptHistory'],'adapter':'deterministic-browser-fixture','executionMode':'fixture','upstreamExecuted':False,'outcome':'verified' if verdict['passed'] else worker['status'],'startedAt':checkpoint['startedAt'],'finishedAt':time.time(),'metrics':{'verifiedCompletions':int(verdict['passed']),'elapsedSeconds':time.time()-checkpoint['startedAt'],'attemptElapsedSeconds':time.time()-start,**operator_metrics(json.loads((out/'events.json').read_text()) if (out/'events.json').exists() else [])},'checks':verdict['checks'],'media':{'clips':[p.name for p in out.glob('*.webm')],'screenshots':[p.name for p in out.glob('*.png')]},'evidence':['verification.json','worker.json','checkpoint.json']+(['events.json'] if (out/'events.json').exists() else [])+(['browser-verification.json'] if (out/'browser-verification.json').exists() else []),'limitations':['Fixture only; upstream Runspindle does not execute.','Comparative staff-time savings untested.']}
- (out/'manifest.json').write_text(json.dumps(manifest,indent=2));print(json.dumps(manifest));return verdict['passed']
+ (out/'manifest.json').write_text(json.dumps(manifest,indent=2))
+ if not timer:print(json.dumps(manifest))
+ return verdict['passed']
 def assemble():
  dest=ROOT/'artifacts/package';dest.mkdir(parents=True,exist_ok=True);cards=[];notes=['# Runspindle demo suite\n\nFictional fixtures. Conceptual interface. No upstream integration claim.\n']
  for p in sorted((ROOT/'artifacts').glob('*/manifest.json')):
@@ -100,8 +138,17 @@ def assemble():
    if p.is_file():z.write(p,p.relative_to(dest))
  print(dest/'index.html')
 def main():
- p=argparse.ArgumentParser();p.add_argument('command',choices=['bootstrap','doctor','up','reset','run','record','record-all','assemble','test','verify','resume','fault-matrix']);p.add_argument('case',nargs='?',choices=CASES);p.add_argument('--fault',default='normal');p.add_argument('--run-id');a=p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument('command',choices=['bootstrap','doctor','up','reset','run','record','record-all','assemble','test','verify','resume','fault-matrix','deposit-probe']);p.add_argument('case',nargs='?',choices=CASES);p.add_argument('--fault',default='normal');p.add_argument('--run-id');a=p.parse_args()
  if a.command=='bootstrap':subprocess.run(['npm','ci'],cwd=ROOT,check=True);subprocess.run(['npx','playwright','install','chromium'],cwd=ROOT,check=True)
+ elif a.command=='deposit-probe':
+  timer=DepositTimer()
+  try:run("bookkeeper-deposit","expired",timer=timer)
+  except subprocess.TimeoutExpired:timer.status="timeout"
+  except (OSError,ValueError,KeyError):pass
+  print(json.dumps(dict(schema_version=1, suite="synthetic/demo-suite", oracle_version=1,
+                        correlation_id=timer.correlation, fixture_revision=sha(ROOT/"workflows/bookkeeper-deposit"),
+                        observer_revision=sha(ROOT), upstreamExecuted=False, clock="monotonic_ns",
+                        status=timer.status, value=timer.duration, unit="ns")))
  elif a.command=='doctor':print(json.dumps({'python':sys.version,'node':shutil.which('node'),'git':shutil.which('git'),'submodules':subprocess.run(['git','submodule','status'],cwd=ROOT,capture_output=True,text=True).stdout,'browser':'Run a case to verify actual browser availability'},indent=2))
  elif a.command=='up':serve()
  elif a.command=='reset':reset(a.case,a.fault)
