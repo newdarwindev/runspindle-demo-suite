@@ -3,9 +3,10 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import sys
 import zipfile
 
@@ -68,10 +69,59 @@ def verify_archive(source, digest, target):
                     shutil.copyfileobj(reader, writer)
 
 
+def verify_presentation(path):
+    """Verify the manifest's exact file set, checksums, and stated fixture scope."""
+    with zipfile.ZipFile(path) as bundle:
+        names = set()
+        for item in bundle.infolist():
+            name = item.filename
+            parsed = PurePosixPath(name)
+            if (
+                item.is_dir() or stat.S_ISLNK(item.external_attr >> 16)
+                or parsed.is_absolute() or ".." in parsed.parts
+                or "\\" in name or parsed.as_posix() != name or name in names
+            ):
+                raise ValueError("Presentation ZIP contains an unsafe or duplicate member")
+            names.add(name)
+        if not {"checksums.json", "evidence-index.json", "index.html"} <= names:
+            raise ValueError("Presentation ZIP is missing its verification files")
+        checksums = json.loads(bundle.read("checksums.json"), object_pairs_hook=unique_object)
+        if not isinstance(checksums, dict) or set(checksums) != names - {"checksums.json"}:
+            raise ValueError("Presentation ZIP does not match its checksum manifest")
+        for name, expected in checksums.items():
+            if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise ValueError("Invalid presentation member digest")
+            with bundle.open(name) as member:
+                actual = hashlib.file_digest(member, "sha256").hexdigest()
+            if not hmac.compare_digest(actual, expected):
+                raise ValueError("Presentation member digest differs from its manifest")
+        evidence = json.loads(bundle.read("evidence-index.json"), object_pairs_hook=unique_object)
+        if evidence.get("fixtureOnly") is not True or evidence.get("upstreamExecuted") is not False:
+            raise ValueError("Presentation is missing fixture-only scope")
+        if b"FICTIONAL DEMO " not in bundle.read("index.html"):
+            raise ValueError("Presentation is missing its visible audience label")
+        return len(checksums)
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate presentation manifest key")
+        result[key] = value
+    return result
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "metadata":
         verify_metadata(json.loads(Path(sys.argv[2]).read_text()), os.environ)
     elif sys.argv[1] == "archive":
-        verify_archive(Path(sys.argv[2]), os.environ["ARTIFACT_DIGEST"], Path(sys.argv[3]))
+        target = Path(sys.argv[3])
+        verify_archive(Path(sys.argv[2]), os.environ["ARTIFACT_DIGEST"], target)
+        count = verify_presentation(target / "presentation.zip")
+        print(f"Verified {count} presentation member digests")
+        for asset in sorted(target.iterdir()):
+            with asset.open("rb") as stream:
+                print(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {asset.name}")
     else:
         raise SystemExit("Expected metadata or archive")
