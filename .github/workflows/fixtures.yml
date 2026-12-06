@@ -123,8 +123,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="demo-${GITHUB_SHA:0:12}"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          ref="refs/tags/$tag"
+          # Exact ref: ignore similarly prefixed tags. An API failure is not absence.
+          tag_binding() {
+            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+              jq -er --arg ref "$ref" '
+                map(select(.ref == $ref)) |
+                if length == 0 then "absent"
+                elif length == 1 and .[0].object.type == "commit" then .[0].object.sha
+                else error("Tag is ambiguous or is not a lightweight commit tag") end'
+          }
+          assert_tag_binding() {
+            local binding
+            binding="$(tag_binding)" || return 1
+            if [[ "$binding" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release tag $tag is not bound to the verified commit."
+              return 1
+            fi
+          }
+          binding="$(tag_binding)"
+          if [[ "$binding" == absent ]]; then
+            # Never force-update a conflicting tag. A concurrent creation fails closed.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=$ref" -f "sha=$GITHUB_SHA" >/dev/null
+          fi
+          assert_tag_binding
           gh release create "$tag" "$RUNNER_TEMP"/demo-release/* \
-            --target "$GITHUB_SHA" --draft --prerelease \
+            --target "$GITHUB_SHA" --verify-tag --draft --prerelease \
             --title "Verified fixture presentation ${GITHUB_SHA:0:7}" \
             --notes "Synthetic fixture recordings and independent gallery evidence, not a live upstream deployment. Download presentation.zip, extract and open index.html. Verified CI: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT. Artifact: $ARTIFACT_ID (sha256:$ARTIFACT_DIGEST)."
+          assert_tag_binding
           gh release edit "$tag" --draft=false
+          assert_tag_binding
