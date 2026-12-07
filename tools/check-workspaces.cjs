@@ -2,6 +2,7 @@
 const {chromium}=require('playwright');
 const fs=require('fs'),path=require('path'),cp=require('child_process'),assert=require('assert/strict');
 const root=path.resolve(__dirname,'..'),out=path.join(root,'artifacts','workspaces');
+const {recordPracticalTour}=require('./record-practical-tour.cjs');
 const apps=JSON.parse(fs.readFileSync(path.join(root,'contracts/apps.json')));
 const cases=JSON.parse(fs.readFileSync(path.join(root,'contracts/cases.json')));
 (async()=>{
@@ -42,8 +43,9 @@ const cases=JSON.parse(fs.readFileSync(path.join(root,'contracts/cases.json')));
   }
  }finally{await browser.close()}
  const concat=path.join(out,'clips.txt');fs.writeFileSync(concat,videos.map(p=>`file '${path.basename(p)}'`).join('\n'));
- cp.execFileSync('ffmpeg',['-y','-f','concat','-safe','0','-i',concat,'-c:v','libx264','-pix_fmt','yuv420p','-movflags','+faststart',path.join(out,'workspace-tour.mp4')],{stdio:'pipe'});
+ cp.execFileSync('ffmpeg',['-y','-f','concat','-safe','0','-i',concat,'-c:v','libx264','-pix_fmt','yuv420p','-movflags','+faststart',path.join(out,'workspace-survey.mp4')],{stdio:'pipe'});
+ const practicalTour=recordPracticalTour(root,out);
  const seconds=Number(cp.execFileSync('ffprobe',['-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',path.join(out,'workspace-tour.mp4')],{encoding:'utf8'}).trim());
- const evidence={passed:true,workingTreeClean:!cp.execFileSync('git',['status','--porcelain'],{cwd:root,encoding:'utf8'}).trim(),sourceCommit:cp.execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),runner:process.env.RUNNER_NAME||'local-preflight',runId:process.env.GITHUB_RUN_ID||null,startedAt:started.toISOString(),finishedAt:new Date().toISOString(),elapsedSeconds:(Date.now()-started)/1000,videoSeconds:seconds,results};
+ const evidence={passed:true,workingTreeClean:!cp.execFileSync('git',['status','--porcelain'],{cwd:root,encoding:'utf8'}).trim(),sourceCommit:cp.execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),runner:process.env.RUNNER_NAME||'local-preflight',runId:process.env.GITHUB_RUN_ID||null,startedAt:started.toISOString(),finishedAt:new Date().toISOString(),elapsedSeconds:(Date.now()-started)/1000,videoSeconds:seconds,practicalTour,results};
  fs.writeFileSync(path.join(out,'verification.json'),JSON.stringify(evidence,null,2));console.log(JSON.stringify(evidence));
 })().catch(e=>{console.error(e);process.exitCode=1});
