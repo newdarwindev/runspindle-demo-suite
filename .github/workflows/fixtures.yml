@@ -10,6 +10,9 @@ concurrency:
 jobs:
   verify:
     runs-on: ["${{ format('runspindle-strix-direct-{0}-{1}-verify', github.run_id, github.run_attempt) }}"]
+    outputs:
+      artifact-id: ${{ steps.presentation.outputs.artifact-id }}
+      artifact-digest: ${{ steps.presentation.outputs.artifact-digest }}
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -76,37 +79,80 @@ jobs:
             pid=$(cat "$RUNNER_TEMP/fixture-server.pid")
             if test -r "/proc/$pid/cmdline" && tr "\0" " " < "/proc/$pid/cmdline" | grep -Fq "tools/demo.py up"; then kill "$pid"; fi
           fi
-      - name: Upload presentation and evidence
+      - id: presentation
+        name: Upload presentation and evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: runspindle-presentation-${{ github.sha }}
+          name: runspindle-presentation-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: artifacts/
           if-no-files-found: error
           retention-days: 30
+
   publish-presentation:
     needs: verify
-    if: github.ref == 'refs/heads/main'
-    runs-on: ["${{ format('runspindle-strix-direct-{0}-{1}-publish-presentation', github.run_id, github.run_attempt) }}"]
-    timeout-minutes: 10
+    # Enabling this opt-in requires a separately approved and configured environment.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEMO_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: demo-presentation-release
+    timeout-minutes: 15
     permissions:
       actions: read
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      ARTIFACT_ID: ${{ needs.verify.outputs.artifact-id }}
+      ARTIFACT_DIGEST: ${{ needs.verify.outputs.artifact-digest }}
     steps:
-      - name: Check provisioned release tool
-        run: command -v gh
-      - name: Download verified presentation artifact
-        run: gh run download "$GITHUB_RUN_ID" --name "runspindle-presentation-$GITHUB_SHA" --dir package
-      - name: Publish durable fixture preview
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download and verify this run's exact presentation archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/demo-artifact.json"
+          python3 tools/release_receipt.py metadata "$RUNNER_TEMP/demo-artifact.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/demo-artifact.zip"
+          python3 tools/release_receipt.py archive "$RUNNER_TEMP/demo-artifact.zip" "$RUNNER_TEMP/demo-release"
+      - name: Stage release and publish only after all assets were uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           tag="demo-${GITHUB_SHA:0:12}"
-          assets=(package/workspaces/workspace-tour.mp4 package/workspaces/verification.json package/presentation.zip package/gallery-verification.json package/gallery-verified.png)
-          if test -f package/presentation-package/combined-reel.mp4; then assets+=(package/presentation-package/combined-reel.mp4); fi
-          if test -f package/presentation-package/combined-reel.webm; then assets+=(package/presentation-package/combined-reel.webm); fi
-          gh release create "$tag" "${assets[@]}" \
-            --target "$GITHUB_SHA" --prerelease \
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          ref="refs/tags/$tag"
+          # Exact ref: ignore similarly prefixed tags. An API failure is not absence.
+          tag_binding() {
+            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+              jq -er --arg ref "$ref" '
+                map(select(.ref == $ref)) |
+                if length == 0 then "absent"
+                elif length == 1 and .[0].object.type == "commit" then .[0].object.sha
+                else error("Tag is ambiguous or is not a lightweight commit tag") end'
+          }
+          assert_tag_binding() {
+            local binding
+            binding="$(tag_binding)" || return 1
+            if [[ "$binding" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release tag $tag is not bound to the verified commit."
+              return 1
+            fi
+          }
+          binding="$(tag_binding)"
+          if [[ "$binding" == absent ]]; then
+            # Never force-update a conflicting tag. A concurrent creation fails closed.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=$ref" -f "sha=$GITHUB_SHA" >/dev/null
+          fi
+          assert_tag_binding
+          gh release create "$tag" "$RUNNER_TEMP"/demo-release/* \
+            --target "$GITHUB_SHA" --verify-tag --draft --prerelease \
             --title "Verified fixture presentation ${GITHUB_SHA:0:7}" \
-            --notes "Actual browser fixture recordings, fault recovery, evaluation approval/rollback, gallery playback and independent evidence. Download presentation.zip, extract and open index.html. Synthetic data and conceptual interface only; upstream Runspindle does not execute and comparative savings are untested. See repository docs/STATUS.md for verification scope. Verified CI: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            --notes "Synthetic fixture recordings and independent gallery evidence, not a live upstream deployment. Download presentation.zip, extract and open index.html. Verified CI: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT. Artifact: $ARTIFACT_ID (sha256:$ARTIFACT_DIGEST)."
+          assert_tag_binding
+          gh release edit "$tag" --draft=false
+          assert_tag_binding
