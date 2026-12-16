@@ -23,6 +23,13 @@ OPTIONAL = {
 }
 
 
+def sha256_stream(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def verify_metadata(receipt, env):
     run = receipt.get("workflow_run") or {}
     name = f"runspindle-presentation-{env['GITHUB_SHA']}-attempt-{env['GITHUB_RUN_ATTEMPT']}"
@@ -57,7 +64,7 @@ def select_members(archive):
 
 def verify_archive(source, digest, target):
     with source.open("rb") as stream:
-        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        actual = sha256_stream(stream)
         if not hmac.compare_digest(digest, actual):
             raise ValueError("Downloaded archive digest differs from build receipt")
         stream.seek(0)
@@ -92,7 +99,7 @@ def verify_presentation(path):
             if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
                 raise ValueError("Invalid presentation member digest")
             with bundle.open(name) as member:
-                actual = hashlib.file_digest(member, "sha256").hexdigest()
+                actual = sha256_stream(member)
             if not hmac.compare_digest(actual, expected):
                 raise ValueError("Presentation member digest differs from its manifest")
         evidence = json.loads(bundle.read("evidence-index.json"), object_pairs_hook=unique_object)
@@ -122,6 +129,6 @@ if __name__ == "__main__":
         print(f"Verified {count} presentation member digests")
         for asset in sorted(target.iterdir()):
             with asset.open("rb") as stream:
-                print(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {asset.name}")
+                print(f"{sha256_stream(stream)}  {asset.name}")
     else:
         raise SystemExit("Expected metadata or archive")

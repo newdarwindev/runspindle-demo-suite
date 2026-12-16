@@ -122,17 +122,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag="demo-${GITHUB_SHA:0:12}"
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           ref="refs/tags/$tag"
           # Exact ref: ignore similarly prefixed tags. An API failure is not absence.
           tag_binding() {
-            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
-              jq -er --arg ref "$ref" '
-                map(select(.ref == $ref)) |
-                if length == 0 then "absent"
-                elif length == 1 and .[0].object.type == "commit" then .[0].object.sha
-                else error("Tag is ambiguous or is not a lightweight commit tag") end'
+            local response
+            response="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")" || return 1
+            printf '%s' "$response" | python3 tools/publication_policy.py tag-binding "$ref"
           }
           assert_tag_binding() {
             local binding
