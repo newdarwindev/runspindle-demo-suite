@@ -4,6 +4,12 @@ Teach it a real job. Run it again. Measure the difference.
 
 Fictional small-business browser apps, synthetic data and deterministic fixture workflows. New operator screens are conceptual interfaces. Fixture success does not prove upstream Runspindle integration or competitive savings.
 
+## Watch the combined UI reel
+
+[Play the full Runspindle Demo Suite reel (MP4)](https://github.com/newdarwindev/runspindle-demo-suite/releases/download/demo-b3f0cabb41a0/combined-reel.mp4) · [GitHub Actions recording artifact](https://github.com/newdarwindev/runspindle-demo-suite/actions/runs/47382454819/artifacts/15863904688)
+
+Recorded browser interactions use fictional businesses and synthetic data. This reel does not demonstrate live customer workflows or production integration.
+
 ## Start
 
 ```sh
