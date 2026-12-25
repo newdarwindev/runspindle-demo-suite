@@ -92,7 +92,7 @@ jobs:
   publish-presentation:
     needs: verify
     # Enabling this opt-in requires a separately approved and configured environment.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEMO_RELEASE_ENABLED == 'true'
+    if: needs.verify.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEMO_RELEASE_ENABLED == 'true'
     runs-on: ubuntu-24.04
     environment: demo-presentation-release
     timeout-minutes: 15
@@ -112,12 +112,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/demo-artifact.json"
           python3 tools/release_receipt.py metadata "$RUNNER_TEMP/demo-artifact.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/demo-artifact.zip"
-          python3 tools/release_receipt.py archive "$RUNNER_TEMP/demo-artifact.zip" "$RUNNER_TEMP/demo-release"
+          python3 tools/release_receipt.py archive "$RUNNER_TEMP/demo-artifact.zip" "$RUNNER_TEMP/demo-release" "$RUNNER_TEMP/demo-assets.json"
       - name: Stage release and publish only after all assets were uploaded
         env:
           GH_TOKEN: ${{ github.token }}
@@ -140,6 +141,11 @@ jobs:
               return 1
             fi
           }
+          list_releases() {
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100"
+          }
+          # A prior draft or published release requires separate review.
+          list_releases | python3 tools/publication_policy.py require-absent "$tag"
           binding="$(tag_binding)"
           if [[ "$binding" == absent ]]; then
             # Never force-update a conflicting tag. A concurrent creation fails closed.
@@ -147,10 +153,12 @@ jobs:
               -f "ref=$ref" -f "sha=$GITHUB_SHA" >/dev/null
           fi
           assert_tag_binding
+          notes="Synthetic fixture recordings and independent gallery evidence, not a live upstream deployment. Download presentation.zip, extract and open index.html. Verified commit: $GITHUB_SHA. CI: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT. Artifact: $ARTIFACT_ID (sha256:$ARTIFACT_DIGEST)."
           gh release create "$tag" "$RUNNER_TEMP"/demo-release/* \
             --target "$GITHUB_SHA" --verify-tag --draft --prerelease \
             --title "Verified fixture presentation ${GITHUB_SHA:0:7}" \
-            --notes "Synthetic fixture recordings and independent gallery evidence, not a live upstream deployment. Download presentation.zip, extract and open index.html. Verified CI: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT. Artifact: $ARTIFACT_ID (sha256:$ARTIFACT_DIGEST)."
+            --notes "$notes"
+          release_id="$(list_releases | python3 tools/publication_policy.py draft-id "$tag" "$notes" "$RUNNER_TEMP/demo-assets.json")"
           assert_tag_binding
-          gh release edit "$tag" --draft=false
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false >/dev/null
           assert_tag_binding

@@ -54,7 +54,8 @@ def select_members(archive):
     for item in archive.infolist():
         if item.filename not in REQUIRED | OPTIONAL:
             continue
-        if item.is_dir() or item.file_size <= 0 or item.filename in recorded:
+        if (item.is_dir() or stat.S_ISLNK(item.external_attr >> 16)
+                or item.file_size <= 0 or item.filename in recorded):
             raise ValueError(f"Invalid or duplicated release member: {item.filename}")
         recorded[item.filename] = item
     if missing := REQUIRED - recorded.keys():
@@ -121,14 +122,21 @@ def unique_object(pairs):
 
 if __name__ == "__main__":
     if sys.argv[1] == "metadata":
-        verify_metadata(json.loads(Path(sys.argv[2]).read_text()), os.environ)
+        verify_metadata(json.loads(Path(sys.argv[2]).read_text(), object_pairs_hook=unique_object), os.environ)
     elif sys.argv[1] == "archive":
         target = Path(sys.argv[3])
         verify_archive(Path(sys.argv[2]), os.environ["ARTIFACT_DIGEST"], target)
         count = verify_presentation(target / "presentation.zip")
         print(f"Verified {count} presentation member digests")
+        digests = {}
         for asset in sorted(target.iterdir()):
             with asset.open("rb") as stream:
-                print(f"{sha256_stream(stream)}  {asset.name}")
+                digest = sha256_stream(stream)
+            print(f"{digest}  {asset.name}")
+            digests[asset.name] = f"sha256:{digest}"
+        if len(sys.argv) == 5:
+            # Keep the upload receipt outside the directory of release assets.
+            with Path(sys.argv[4]).open("x") as receipt:
+                json.dump(digests, receipt)
     else:
         raise SystemExit("Expected metadata or archive")
